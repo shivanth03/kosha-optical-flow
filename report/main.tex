@@ -1,0 +1,280 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{balance}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!70!black,
+    citecolor=blue!70!black,
+    urlcolor=blue!70!black
+}
+
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+
+\begin{document}
+
+\title{Classical vs.\ Deep Optical Flow Estimation for Robotic Perception:\\
+Zero-Shot Benchmarking, Edge-Deployment Pareto Analysis, and Self-Supervised Confidence Filtering}
+
+\author{
+\IEEEauthorblockN{Shivanth}
+\IEEEauthorblockA{Computer Vision Intern Assignment Submission --- Kosha Labs\\
+Email: \texttt{bnshivanthkumar30@gmail.com} \;|\; Code: \url{https://github.com/shivanth03/kosha-optical-flow}}
+}
+
+\maketitle
+
+\begin{abstract}
+Dense optical flow is a core front-end primitive for visual odometry (VO), visual-inertial SLAM, and dynamic object tracking in robotics. Yet deploying optical flow on resource-constrained embodied platforms requires balancing sub-pixel accuracy, large-displacement robustness, occlusion handling, latency, and GPU memory footprint. In this report, we present a rigorous, zero-shot comparative study of five dense optical flow methods spanning two classical paradigms (\textbf{Farneback} polynomial expansion and \textbf{DIS-Medium} dense inverse search) and two distinct deep learning paradigms (\textbf{RAFT-Large}/\textbf{RAFT-Small} recurrent 4D correlation volumes and \textbf{GMFlow} global Transformer matching), evaluated across all 23 scenes (2,082 frame pairs) of the \textbf{MPI-Sintel} benchmark (\texttt{clean} and \texttt{final} passes) with zero Sintel data leakage. Beyond standard accuracy metrics, we design a robotics-oriented KPI framework and conduct three out-of-the-box studies on an NVIDIA L4 GPU: (1)~an FP32/FP16 and recurrent-iteration Pareto analysis revealing that \textbf{RAFT-Large-FP16 (4 iters)} runs at 27.3~FPS (2.03~px EPE) while \textbf{RAFT-Small-FP16 (4 iters)} reaches 40.5~FPS, and uncovering that RAFT's 4D correlation volume—not parameter count—dominates peak VRAM; (2)~a camera corruption stress test showing that while deep models are invariant to exposure flicker, classical \textbf{DIS-Medium} (4.98~px) surprisingly outperforms zero-shot \textbf{RAFT-Large} (5.73~px) under severe low-light Gaussian noise ($\sigma=45$); and (3)~self-supervised forward--backward cycle-consistency masking, which rejects only 9--12\% of pixels without ground truth to slash EPE by \textbf{83.6\%} for DIS-Medium ($4.10 \rightarrow 0.67$~px) and \textbf{78.3\%} for RAFT-Large ($2.08 \rightarrow 0.45$~px).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Optical Flow, Visual Odometry, RAFT, GMFlow, DIS Optical Flow, Edge Deployment, Forward--Backward Consistency, Robotics Perception.
+\end{IEEEkeywords}
+
+% =========================================================================
+\section{Introduction}
+% =========================================================================
+Estimating dense 2D pixel motion $\mathbf{f}(\mathbf{x}) = (u, v)^\top$ between consecutive frames $I_t$ and $I_{t+1}$ underpins modern robotic perception, from ego-motion estimation and visual-inertial tracking to collision avoidance and loop-closure verification. Classical variational and local matching methods rely on handcrafted brightness constancy and spatial smoothness priors, making them lightweight and CPU-friendly, but brittle under fast camera motion, motion blur, lighting flicker, and occlusions. Conversely, deep learning architectures learn photometric-invariant visual features and global correspondence priors, yet introduce substantial compute, latency, and VRAM overhead that complicate real-time ($\ge 30$~FPS) deployment on edge hardware.
+
+To guide practical model selection for robotics and visual-inertial systems, this work makes four contributions:
+\begin{enumerate}
+    \item \textbf{Leak-Free Full-Dataset Evaluation:} We benchmark two classical methods (\textit{Farneback}, \textit{DIS-Medium}) and three deep models spanning two distinct architectures (\textit{RAFT-Small}, \textit{RAFT-Large}, and Transformer-based \textit{GMFlow}) on all 23 scenes (1,041 pairs $\times$ 2 passes) of MPI-Sintel using strictly zero-shot weights trained only on FlyingChairs and FlyingThings3D.
+    \item \textbf{Multi-Tier Robotics KPI Suite:} We evaluate accuracy (Mean/Median EPE, Fl-all, AAE, motion-stratified $s_{0\text{--}10}$, $s_{10\text{--}40}$, $s_{40+}$, occluded vs.\ non-occluded EPE), systems efficiency (isolated latency, FPS, peak VRAM, parameter count), and ground-truth-free reliability (forward--backward cycle consistency).
+    \item \textbf{Architectural \& Deployment Trade-off Discovery:} We quantify RAFT's 4D correlation-volume VRAM bottleneck against GMFlow's 32.5\% lower memory footprint, and map the FP16 + iteration-pruning Pareto frontier on an NVIDIA L4 GPU.
+    \item \textbf{Robustness \& Self-Supervised Filtering:} We stress-test all models under realistic robotic camera degradations and demonstrate how unsupervised forward--backward masking produces sub-pixel reliable flow masks for downstream visual odometry.
+\end{enumerate}
+
+% =========================================================================
+\section{Methodology}
+% =========================================================================
+Given two consecutive RGB frames $I_1, I_2 \in \mathbb{R}^{H \times W \times 3}$, dense optical flow seeks a displacement field $\mathbf{f} = (u, v)^\top$ satisfying the brightness constancy assumption $I_1(\mathbf{x}) \approx I_2(\mathbf{x} + \mathbf{f}(\mathbf{x}))$.
+
+\subsection{Classical Approaches (CPU)}
+\textbf{1) Farneback Polynomial Expansion \cite{farneback2003}:} Approximates each local image neighborhood with a quadratic polynomial $f(\mathbf{x}) \sim \mathbf{x}^\top \mathbf{A} \mathbf{x} + \mathbf{b}^\top \mathbf{x} + c$ and estimates displacement by equating polynomial coefficients across a 3-level Gaussian pyramid (\texttt{pyr\_scale}=0.5, \texttt{winsize}=15, \texttt{iterations}=3, \texttt{poly\_n}=5, \texttt{poly\_sigma}=1.2).
+
+\textbf{2) Dense Inverse Search (DIS-Medium) \cite{kroeger2016}:} Uses an inverse compositional Lucas--Kanade patch search over a coarse-to-fine pyramid, followed by dense variational refinement. By avoiding costly descriptor matching and leveraging fast patch aggregation, DIS serves as a strong real-time CPU baseline for robotics.
+
+\subsection{Deep Learning Approaches (GPU, Zero-Shot)}
+To guarantee \textbf{zero data leakage} when evaluating on MPI-Sintel \texttt{training}, all deep models use publicly released weights trained exclusively on synthetic \textit{FlyingChairs} and \textit{FlyingThings3D} (never fine-tuned on Sintel):
+
+\textbf{3) RAFT-Large \& RAFT-Small (\texttt{C\_T\_V2}) \cite{teed2020raft}:} Extracts $1/8$-resolution dense feature maps via a convolutional encoder, constructs a 4-level \textbf{4D all-pairs correlation pyramid} $\mathcal{C} \in \mathbb{R}^{H/8 \times W/8 \times H/8 \times W/8}$, and iteratively refines the flow field via a convolutional GRU over $K$ updates (default $K=12$). Input frames are normalized to $[-1, 1]$ and replicate-padded to multiples of 8 ($436 \times 1024 \rightarrow 440 \times 1024$), then unpadded prior to evaluation.
+
+\textbf{4) GMFlow (\texttt{gmflow\_things}) \cite{xu2022gmflow}:} Reformulates optical flow as \textbf{global matching} rather than iterative local refinement. Features extracted by a CNN backbone are enhanced with 6 Swin Transformer self- and cross-attention layers, followed by a single-pass global softmax correlation and self-attention flow propagation. Inputs are padded to multiples of 16 ($448 \times 1024$).
+
+% =========================================================================
+\section{Experimental Setup \& KPI Framework}
+% =========================================================================
+\textbf{Dataset:} We evaluate on the complete \textbf{MPI-Sintel} \cite{butler2012sintel} \texttt{training} split (23 scenes, 1,041 frame pairs per pass, $436 \times 1024$ resolution), which provides dense ground-truth \texttt{.flo} fields alongside binary \texttt{occlusions} and \texttt{invalid} masks. Both the \texttt{clean} pass (albedo + shading) and \texttt{final} pass (adding motion blur, atmospheric fog, and lighting effects) are evaluated (2,082 pairs total).
+
+\textbf{Hardware:} All benchmarks were executed on a Google Colab instance equipped with an \textbf{NVIDIA L4 GPU} (24~GB VRAM, Ada Lovelace Tensor Cores, CUDA~13.0, PyTorch~2.14.1) and 12 vCPUs (OpenCV~4.14.0). Systems KPIs were measured in isolation per model (10 warmup runs, 50 timed runs with \texttt{torch.cuda.synchronize()} and cleared CUDA cache).
+
+\textbf{KPI Definitions:} Over all valid pixels $\mathcal{V}$ (excluding \texttt{invalid} masks and non-finite GT):
+\begin{itemize}
+    \item \textbf{End-Point Error (EPE):} $\text{EPE}(\mathbf{x}) = \|\mathbf{f}(\mathbf{x}) - \mathbf{f}_{\text{gt}}(\mathbf{x})\|_2$ (reported as Mean and Median).
+    \item \textbf{Outlier Rate (Fl-all):} Percentage of pixels in $\mathcal{V}$ with $\text{EPE} > 3.0\text{ px}$ \emph{and} $\text{EPE} / \|\mathbf{f}_{\text{gt}}\|_2 > 5\%$.
+    \item \textbf{Average Angular Error (AAE):} Mean 3D space-time vector angle in degrees between $(u, v, 1)$ and $(u_{\text{gt}}, v_{\text{gt}}, 1)$.
+    \item \textbf{Stratified \& Occlusion EPE:} Mean EPE partitioned by GT displacement magnitude ($s_{0\text{--}10}$, $s_{10\text{--}40}$, $s_{40+}$~px) and by ground-truth \texttt{occ} vs.\ \texttt{noc} masks.
+    \item \textbf{Forward--Backward Consistency Error (GT-Free):}
+    \begin{equation}
+        e_{\text{fb}}(\mathbf{x}) = \left\|\mathbf{f}_{\text{fwd}}(\mathbf{x}) + \mathbf{f}_{\text{bwd}}\!\left(\mathbf{x} + \mathbf{f}_{\text{fwd}}(\mathbf{x})\right)\right\|_2
+    \end{equation}
+\end{itemize}
+
+% =========================================================================
+\section{Main Benchmark Results}
+% =========================================================================
+Table~\ref{tab:main_results} summarizes the full 23-scene zero-shot KPIs across all five models.
+
+\begin{table*}[t]
+\centering
+\caption{Full 23-Scene MPI-Sintel Zero-Shot Benchmark (1,041 Frame Pairs per Pass) \& Isolated Systems KPIs (NVIDIA L4 GPU / 12 vCPU). Best per-pass values in \textbf{bold}.}
+\label{tab:main_results}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llcccccccccccc}
+\toprule
+\textbf{Pass} & \textbf{Model} & \textbf{EPE$\downarrow$} & \textbf{Med$\downarrow$} & \textbf{Fl-all$\downarrow$} & \textbf{AAE$\downarrow$} & \textbf{$s_{0\text{--}10}$$\downarrow$} & \textbf{$s_{10\text{--}40}$$\downarrow$} & \textbf{$s_{40+}$$\downarrow$} & \textbf{Occ$\downarrow$} & \textbf{Noc$\downarrow$} & \textbf{Params} & \textbf{FPS$\uparrow$} & \textbf{VRAM} \\
+ &  & (px) & (px) & (\%) & (deg) & (px) & (px) & (px) & (px) & (px) & (M) & (Hz) & (MB) \\
+\midrule
+\multirow{5}{*}{\rotatebox{90}{\textbf{Clean}}}
+& Farneback     & 10.315 & 7.241 & 31.12 & 25.14 & 2.647 & 10.877 & 60.279 & 17.642 & 9.232 & --- & 7.6 & 0 \\
+& DIS-Medium    &  4.919 & 0.749 & 11.99 &  9.16 & 2.815 &  7.580 & 36.134 & 15.151 & 3.082 & --- & \textbf{42.9} & \textbf{0} \\
+& RAFT-Small    &  2.050 & 0.402 &  6.89 &  6.14 & 1.525 &  4.102 & 20.212 &  6.764 & 1.224 & 0.99 & 19.1 & 659.8 \\
+& GMFlow        &  1.500 & 0.440 &  5.62 &  5.84 & 1.352 &  3.371 & 14.735 & \textbf{4.877} & 0.904 & 4.68 & 9.4 & 461.8 \\
+& RAFT-Large    & \textbf{1.395} & \textbf{0.217} & \textbf{4.08} & \textbf{3.90} & \textbf{1.143} & \textbf{2.869} & \textbf{14.303} & 4.920 & \textbf{0.712} & 5.26 & 11.2 & 683.9 \\
+\midrule
+\multirow{5}{*}{\rotatebox{90}{\textbf{Final}}}
+& Farneback     & 11.337 & 8.376 & 36.86 & 32.77 & 2.805 & 12.858 & 62.092 & 18.426 & 10.289 & --- & 7.6 & 0 \\
+& DIS-Medium    &  5.786 & 1.914 & 16.67 & 12.36 & 3.044 &  7.728 & 37.262 & 16.693 &  3.956 & --- & \textbf{42.9} & \textbf{0} \\
+& RAFT-Small    &  3.306 & 0.840 & 10.30 &  7.92 & 2.067 &  5.126 & 24.313 &  8.740 &  2.353 & 0.99 & 19.1 & 659.8 \\
+& GMFlow        &  2.862 & 0.928 &  9.45 &  7.70 & 2.006 &  4.555 & \textbf{19.940} & \textbf{7.137} &  2.115 & 4.68 & 9.4 & 461.8 \\
+& RAFT-Large    & \textbf{2.830} & \textbf{0.655} & \textbf{7.75} & \textbf{5.78} & \textbf{1.703} & \textbf{4.301} & 20.547 & 7.350 & \textbf{2.007} & 5.26 & 11.2 & 683.9 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig1_qualitative_grid.png}
+    \caption{Qualitative comparison on a challenging MPI-Sintel \texttt{final} frame (\texttt{cave\_2}, frame 20) featuring large motion and occlusions. Top: HSV color-wheel flow visualizations. Bottom: per-pixel EPE heatmaps (clipped to 0--20~px). Classical methods suffer severe boundary bleeding and large-motion collapse, whereas RAFT-Large and GMFlow recover sharp object boundaries.}
+    \label{fig:qualitative}
+\end{figure*}
+
+\subsection{Key Findings from Classical vs.\ Deep Comparison}
+\begin{itemize}
+    \item \textbf{Large-Motion \& Occlusion Gap:} On \texttt{clean}, \textbf{RAFT-Large} reduces Mean EPE by \textbf{7.4$\times$} over Farneback ($1.395$ vs.\ $10.315$~px) and \textbf{3.5$\times$} over DIS-Medium ($4.919$~px). The gap widens dramatically on large displacements ($s_{40+}$: $14.30$ vs.\ $60.28$~px) and occluded regions ($4.92$ vs.\ $17.64$~px).
+    \item \textbf{RAFT vs.\ GMFlow Architectural Complementarity:} While \textbf{RAFT-Large} dominates sub-pixel precision (\texttt{Med} $0.217$ vs.\ $0.440$~px, \texttt{AAE} $3.90^\circ$ vs.\ $5.84^\circ$) due to iterative local GRU refinement, \textbf{GMFlow} outperforms RAFT-Large on \textbf{occluded pixels} on both passes ($4.88$ vs.\ $4.92$~px on \texttt{clean}; $7.14$ vs.\ $7.35$~px on \texttt{final}) and on \textbf{large displacements ($s_{40+}$)} on \texttt{final} ($19.94$ vs.\ $20.55$~px) thanks to single-pass global cross-attention.
+    \item \textbf{The 4D Correlation-Volume VRAM Bottleneck:} Despite having \textbf{5.3$\times$ fewer parameters} than RAFT-Large ($0.99$M vs.\ $5.26$M), RAFT-Small consumes nearly identical peak VRAM ($659.8$ vs.\ $683.9$~MB). Conversely, \textbf{GMFlow} ($4.68$M params) uses \textbf{32.5\% less VRAM} ($461.8$~MB) because it avoids RAFT's dense 4D multi-scale correlation pyramid—a decisive memory advantage for embedded GPUs.
+\end{itemize}
+
+Fig.~\ref{fig:qualitative} illustrates these behaviors on \texttt{cave\_2}, and Fig.~\ref{fig:perscene} breaks down EPE across the eight hardest Sintel \texttt{final} scenes, where rapid non-rigid motion and atmospheric blur cause classical methods to exceed 20--40~px EPE.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{fig5_per_scene_epe.png}
+    \caption{Per-scene Mean EPE across the 8 most challenging MPI-Sintel \texttt{final} scenes. Deep models maintain consistent sub-10~px accuracy even on extreme-motion sequences where classical baselines diverge.}
+    \label{fig:perscene}
+\end{figure}
+
+% =========================================================================
+\section{Out-of-the-Box Robotics Experiments}
+% =========================================================================
+All ablation studies were conducted on a diverse 5-scene validation subset (\texttt{alley\_1}, \texttt{bamboo\_1}, \texttt{cave\_2}, \texttt{market\_2}, \texttt{temple\_2}) spanning small motion, large displacement, foliage occlusion, and motion blur.
+
+\subsection{Experiment 1: L4 Edge-Deployment Pareto (FP16 \& Iteration Pruning)}
+To bridge the gap between offline accuracy and real-time ($\ge 30$~FPS) robotic tracking, we swept RAFT recurrent updates $K \in \{2, 4, 8, 12, 20\}$ in both FP32 and FP16 (\texttt{torch.amp.autocast}) on the NVIDIA L4 (Table~\ref{tab:pareto} and Fig.~\ref{fig:pareto}).
+
+\begin{table}[t]
+\centering
+\caption{Selected Operating Points on the L4 Accuracy--Speed Pareto Frontier (5-Scene Sintel \texttt{final} Subset).}
+\label{tab:pareto}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Configuration} & \textbf{Iters} & \textbf{EPE$\downarrow$} & \textbf{Fl-all$\downarrow$} & \textbf{Lat.$\downarrow$} & \textbf{FPS$\uparrow$} & \textbf{VRAM} \\
+ & ($K$) & (px) & (\%) & (ms) & (Hz) & (MB) \\
+\midrule
+RAFT-Small FP32 & 12 & 2.497 & 7.48 & 52.6 & 19.0 & 659.8 \\
+RAFT-Small FP16 &  4 & 2.972 & 9.41 & 24.7 & \textbf{40.5} & \textbf{372.2} \\
+RAFT-Small FP16 &  8 & 2.539 & 7.86 & 35.7 & 28.0 & 386.1 \\
+\midrule
+RAFT-Large FP32 & 12 & 1.854 & 5.23 & 89.6 & 11.2 & 683.9 \\
+RAFT-Large FP16 &  2 & 2.669 & 8.50 & 27.2 & \textbf{36.7} & 403.6 \\
+RAFT-Large FP16 &  4 & 2.033 & 6.42 & 36.6 & 27.3 & 410.8 \\
+RAFT-Large FP16 & 12 & \textbf{1.847} & \textbf{5.23} & 74.9 & 13.4 & 438.4 \\
+RAFT-Large FP16 & 20 & 1.898 & 5.20 & 112.5 & 8.9 & 469.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.88\columnwidth]{fig2_pareto_frontier.png}
+    \caption{Accuracy--Speed Pareto frontier on NVIDIA L4 GPU vs.\ CPU baselines. FP16 + iteration pruning pushes both RAFT-Small (40.5~FPS) and RAFT-Large (36.7~FPS) past the 30~FPS real-time robotics threshold.}
+    \label{fig:pareto}
+\end{figure}
+
+\textbf{Takeaways:} (1)~\textbf{FP16 is a free lunch:} at $K=12$, RAFT-Large-FP16 achieves virtually identical accuracy ($1.847$ vs.\ $1.854$~px) while reducing peak VRAM by \textbf{36--44\%} and accelerating inference up to \textbf{1.6$\times$}. (2)~\textbf{Better than scaling down:} \texttt{RAFT-Large-FP16 (4 iters)} reaches \textbf{27.3~FPS} at $2.033$~px EPE, strictly dominating \texttt{RAFT-Small-FP32 (20 iters)} ($2.328$~px at $12.8$~FPS) in both accuracy and $2.1\times$ higher speed. (3)~\textbf{Zero-shot over-iteration:} Increasing $K$ from 12 to 20 slightly degrades EPE ($1.847 \rightarrow 1.898$~px) while increasing latency by 49\%, indicating diminishing returns under domain shift.
+
+\subsection{Experiment 2: Robotics Camera Corruption Stress Test}
+Egocentric and robotic cameras frequently suffer from yaw-induced motion blur, dark-room sensor noise, auto-exposure flicker, and low-resolution VIO sensors. We injected four GT-preserving corruptions onto the \texttt{clean} validation subset (Fig.~\ref{fig:stress} and Table~\ref{tab:stress}).
+
+\begin{table}[t]
+\centering
+\caption{Mean EPE (px) Under Severe Robotics Camera Corruptions (5-Scene Sintel \texttt{clean} Subset). Best per row in \textbf{bold}.}
+\label{tab:stress}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Corruption Condition} & \textbf{Farneback} & \textbf{DIS-Med} & \textbf{RAFT-S} & \textbf{RAFT-L} \\
+\midrule
+Baseline (Clean)          &  9.014 & 3.547 & 1.859 & \textbf{1.341} \\
+Motion Blur ($k=25$~px)   & 10.886 & 3.876 & 2.776 & \textbf{2.523} \\
+Low-Light Noise ($\sigma=45$) & 8.953 & \textbf{4.976} & 6.451 & 5.725 \\
+Exposure Flicker ($1.6\times$) & 9.049 & 4.472 & 1.851 & \textbf{1.296} \\
+Low-Res Sensor ($0.25\times$)  & 10.595 & 3.853 & 2.241 & \textbf{1.750} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.83\columnwidth]{fig3_corruption_stress.png}
+    \caption{Degradation curves under four robotic camera corruptions. While RAFT-Large is invariant to exposure flicker, classical \textbf{DIS-Medium outperforms both RAFT models under severe low-light noise ($\sigma=45$)}.}
+    \label{fig:stress}
+\end{figure}
+
+\textbf{Critical Out-of-the-Box Finding:}
+\begin{itemize}
+    \item \textbf{Exposure Invariance:} Scaling Frame~2 intensity by $1.6\times$ degrades classical DIS-Medium by \textbf{+26\%} ($3.55 \rightarrow 4.47$~px) by violating brightness constancy, whereas \textbf{RAFT-Large-FP16} remains completely invariant ($1.34 \rightarrow 1.30$~px).
+    \item \textbf{Severe Low-Light Noise Crossover ($\sigma=45$):} Surprisingly, \textbf{DIS-Medium ($4.98$~px) beats both RAFT-Large ($5.73$~px) and RAFT-Small ($6.45$~px)} under heavy Gaussian noise. Because zero-shot CNN encoders trained on clean synthetic renders are vulnerable to high-frequency sensor noise, DIS's coarse-to-fine patch averaging acts as an implicit spatial denoiser. This directly motivates noise-augmented training or a lightweight bilateral/learned denoising front-end before deep flow in dark indoor robotics.
+\end{itemize}
+
+\subsection{Experiment 3: Self-Supervised Forward--Backward Confidence Masking}
+Real-world egocentric/VIO datasets lack dense optical flow ground truth. To provide downstream SLAM/VO pipelines with a reliable per-pixel uncertainty filter, we evaluated forward--backward consistency thresholding ($e_{\text{fb}} \le \tau$) on Sintel \texttt{final} (Fig.~\ref{fig:fb} and Table~\ref{tab:fb}).
+
+\begin{table}[t]
+\centering
+\caption{Self-Supervised Forward--Backward Filtering ($\tau = 1.5$~px) on Sintel \texttt{final} (No Ground Truth Used for Filtering).}
+\label{tab:fb}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model} & \textbf{All EPE} & \textbf{Retained EPE} & \textbf{Error Drop} & \textbf{Cov.} & \textbf{Occ F1} \\
+ & (px) & ($\tau \le 1.5$~px) & (\%) & (\%) & ($\tau > 1.5$) \\
+\midrule
+Farneback       & 10.054 & 8.096 & $-19.5\%$ & 89.2 & 0.242 \\
+DIS-Medium      &  4.100 & 0.671 & $\mathbf{-83.6\%}$ & 88.4 & 0.470 \\
+RAFT-Small-FP16 &  2.521 & 0.510 & $-79.8\%$ & 89.3 & 0.538 \\
+RAFT-Large-FP16 &  2.080 & \textbf{0.451} & $-78.3\%$ & \textbf{91.2} & \textbf{0.620} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.88\columnwidth]{fig4_fb_confidence.png}
+    \caption{Left: Pixel coverage vs.\ retained EPE as FB threshold $\tau$ tightens. Right: Unsupervised FB mask ($\tau=1.5$~px) on \texttt{cave\_2} compared against true Sintel occlusions (green = true positive occlusions; orange = rejected high-error boundaries).}
+    \label{fig:fb}
+\end{figure}
+
+\textbf{Impact for Visual Odometry:} Rejecting just \textbf{8.8--11.6\%} of cycle-inconsistent pixels yields \textbf{sub-pixel accuracy} across both paradigms: \textbf{DIS-Medium} drops from $4.10 \rightarrow 0.67$~px (\textbf{$-83.6\%$}) while \textbf{RAFT-Large} drops from $2.08 \rightarrow 0.45$~px (\textbf{$-78.3\%$}, with $0.620$ unsupervised occlusion F1). By contrast, Farneback remains at $8.10$~px (F1 $0.242$), exposing dangerous \emph{self-consistent false positives} that corrupt pose estimation.
+
+% =========================================================================
+\section{Recommendations \& Future Work}
+% =========================================================================
+Based on our empirical KPIs, we recommend a tiered deployment strategy for robotic and visual-inertial systems:
+\begin{enumerate}
+    \item \textbf{CPU-Only / Ultra-Low-Power Edge:} Deploy \textbf{DIS-Medium} ($42.9$~FPS, $0$~MB VRAM) paired with \textbf{forward--backward gating ($\tau=1.5$~px)}, yielding $0.67$~px EPE on 88.4\% of the scene—ideal for sparse-to-semi-dense VIO front-ends.
+    \item \textbf{Real-Time Embedded GPU ($\ge 30$~FPS):} Deploy \textbf{RAFT-Large-FP16 (4 iters)} ($27.3$~FPS, $2.03$~px) or \textbf{RAFT-Small-FP16 (4 iters)} ($40.5$~FPS, $2.97$~px), with INT8 TensorRT quantization as the immediate next step.
+    \item \textbf{Memory-Constrained / Large-Motion Perception:} Prefer \textbf{GMFlow} ($461.8$~MB VRAM, best $s_{40+}$ and occlusion EPE) when VRAM is tight or rapid head/drone motion induces $>40$~px frame-to-frame displacements.
+    \item \textbf{Future Work:} Fuse IMU gyroscopic rotation priors to derotate frames prior to flow estimation (shrinking effective pixel displacement into the high-accuracy $s_{0\text{--}10}$ regime) and fine-tune deep encoders with realistic low-light sensor noise augmentation.
+\end{enumerate}
+
+\vspace{-4pt}
+\begin{thebibliography}{9}
+\bibitem{farneback2003}
+G.~Farneb{\"a}ck, ``Two-frame motion estimation based on polynomial expansion,'' in \textit{Scandinavian Conf.\ on Image Analysis (SCIA)}, 2003, pp.~363--370. \href{https://doi.org/10.1007/3-540-45103-X_50}{doi:10.1007/3-540-45103-X\_50}.
+
+\bibitem{kroeger2016}
+T.~Kroeger, R.~Timofte, D.~Dai, and L.~Van~Gool, ``Fast optical flow using dense inverse search,'' in \textit{European Conf.\ on Computer Vision (ECCV)}, 2016, pp.~471--488. \href{https://doi.org/10.1007/978-3-319-46493-0_29}{doi:10.1007/978-3-319-46493-0\_29}.
+
+\bibitem{teed2020raft}
+Z.~Teed and J.~Deng, ``RAFT: Recurrent all-pairs field transforms for optical flow,'' in \textit{European Conf.\ on Computer Vision (ECCV)}, 2020, pp.~402--419. \href{https://doi.org/10.1007/978-3-030-58536-5_24}{doi:10.1007/978-3-030-58536-5\_24}.
+
+\bibitem{xu2022gmflow}
+H.~Xu, J.~Zhang, J.~Cai, H.~Rezatofighi, and D.~Tao, ``GMFlow: Learning optical flow via global matching,'' in \textit{IEEE/CVF Conf.\ on Computer Vision and Pattern Recognition (CVPR)}, 2022, pp.~8121--8130. \href{https://doi.org/10.1109/CVPR52688.2022.00795}{doi:10.1109/CVPR52688.2022.00795}.
+
+\bibitem{butler2012sintel}
+D.~J.~Butler, J.~Wulff, G.~B.~Stanley, and M.~J.~Black, ``A naturalistic open source movie for optical flow evaluation,'' in \textit{European Conf.\ on Computer Vision (ECCV)}, 2012, pp.~611--625. \href{https://doi.org/10.1007/978-3-642-33783-3_44}{doi:10.1007/978-3-642-33783-3\_44}.
+\end{thebibliography}
+
+\end{document}
